@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Unlimited-SVG Studio</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 상단 헤더 바 -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 19l7-7 3 3-7 7-3-3z"/>
+            <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/>
+            <path d="M2 2l7.586 7.586"/>
+            <circle cx="11" cy="11" r="2"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">Unlimited-SVG Studio</span>
+          <span class="brand-sub">Windows Local GPU Vectorizer</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="gpu-chip" id="gpuChip" title="현재 GPU 및 여유 VRAM 상태">
+          <span class="status-dot" id="gpuDot"></span>
+          <span class="gpu-name" id="gpuName">GPU 감지 중...</span>
+          <span class="gpu-vram" id="gpuVram">- / - GiB</span>
+          <span class="badge badge-accent" id="gpuProfileBadge">-</span>
+        </div>
+
+        <div class="model-chip" id="modelChip">
+          <span id="modelStateText">모델 대기 중</span>
+          <button type="button" class="btn-mini" id="btnUnload" disabled title="GPU에서 모델 가중치를 내려 VRAM을 비웁니다">
+            VRAM 비우기
+          </button>
+        </div>
+
+        <button type="button" class="icon-btn" id="btnTheme" title="다크 / 라이트 테마 전환" aria-label="테마 전환">
+          <svg id="themeIconDark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="5"/>
+            <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
+          </svg>
+          <svg id="themeIconLight" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 메인 2패널 워크스페이스 -->
+    <div class="workspace">
+      <!-- 좌측 컨트롤 패널 -->
+      <aside class="sidebar">
+        <div class="sidebar-scroll">
+          <!-- 1. 이미지 입력 -->
+          <section class="panel-card">
+            <div class="card-header">
+              <h2>1. 이미지 입력</h2>
+              <span class="hint">드래그·클릭·Ctrl+V</span>
+            </div>
+
+            <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="이미지 파일 선택 또는 드롭">
+              <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" hidden />
+              <div class="dropzone-empty" id="dropzoneEmpty">
+                <div class="dropzone-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <rect x="3" y="3" width="18" height="18" rx="3"/>
+                    <circle cx="8.5" cy="8.5" r="1.5"/>
+                    <path d="M21 15l-5-5L5 21"/>
+                  </svg>
+                </div>
+                <p class="drop-title">이미지를 여기에 놓거나 클릭</p>
+                <p class="drop-sub">PNG · JPG · WEBP · BMP (투명 배경 자동 처리)</p>
+              </div>
+
+              <div class="dropzone-preview hidden" id="dropzonePreview">
+                <img id="previewImg" alt="선택된 이미지 미리보기" />
+                <div class="preview-bar">
+                  <div class="preview-meta">
+                    <span class="preview-name" id="previewName">-</span>
+                    <span class="preview-dim" id="previewDim">-</span>
+                  </div>
+                  <button type="button" class="btn-mini btn-ghost" id="btnClearInput">변경</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="sample-strip">
+              <span class="mini-label">샘플 바로 불러오기</span>
+              <div class="sample-chips" id="sampleChips">
+                <span class="muted">샘플 불러오는 중...</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- 2. 변환 프리셋 & 해상도 -->
+          <section class="panel-card">
+            <div class="card-header">
+              <h2>2. 이미지 유형 및 해상도</h2>
+            </div>
+
+            <div class="preset-grid" id="presetGrid">
+              <button type="button" class="preset-btn active" data-preset="cad">
+                <span class="preset-title">CAD · 도면</span>
+                <span class="preset-desc">Temp 0.0 · 정밀 선/치수</span>
+              </button>
+              <button type="button" class="preset-btn" data-preset="chart">
+                <span class="preset-title">차트 · 다이어그램</span>
+                <span class="preset-desc">Temp 0.0 · 도형/텍스트</span>
+              </button>
+              <button type="button" class="preset-btn" data-preset="photo">
+                <span class="preset-title">사진 · 일러스트</span>
+                <span class="preset-desc">Temp 0.6 · 다양한 스트로크</span>
+              </button>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label">입력 해상도</label>
+              <div class="segmented" id="resSegment">
+                <button type="button" class="seg-btn active" data-res="2048">2048px 정밀</button>
+                <button type="button" class="seg-btn" data-res="1024">1024px 테스트</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. 고급 GPU / 생성 설정 -->
+          <section class="panel-card">
+            <details id="advancedDetails">
+              <summary class="card-header clickable">
+                <h2>3. 고급 GPU · 생성 설정</h2>
+                <span class="chevron" aria-hidden="true">▾</span>
+              </summary>
+
+              <div class="advanced-body">
+                <div class="form-grid">
+                  <label class="form-field">
+                    <span>메모리 프로파일</span>
+                    <select id="optProfile">
+                      <option value="auto" selected>자동 감지 (권장)</option>
+                      <option value="P6">P6 · 6GB (NF4)</option>
+                      <option value="P8">P8 · 8GB (INT8)</option>
+                      <option value="P10">P10 · 10GB (BF16)</option>
+                      <option value="P12">P12 · 12GB+ (BF16)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>양자화 방식</span>
+                    <select id="optQuant">
+                      <option value="">프로파일 기본</option>
+                      <option value="nf4">NF4 (빠름 · 저VRAM)</option>
+                      <option value="int8">INT8 (정밀 · 8GB+)</option>
+                      <option value="bf16">BF16 (무손실 · 10GB+)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>SAM 청크 행 수</span>
+                    <select id="optSamChunk">
+                      <option value="">프로파일 기본</option>
+                      <option value="512">512 (초저VRAM)</option>
+                      <option value="1024">1024 (6GB 권장)</option>
+                      <option value="2048">2048 (8~10GB)</option>
+                      <option value="4096">4096 (12GB+)</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>최대 생성 토큰</span>
+                    <input type="number" id="optMaxTokens" min="500" max="32000" step="500" value="30000" />
+                  </label>
+
+                  <label class="form-field">
+                    <span>Temperature (비우면 프리셋)</span>
+                    <input type="number" id="optTemp" min="0" max="1.5" step="0.1" placeholder="자동 (프리셋)" />
+                  </label>
+
+                  <label class="form-field toggle-field">
+                    <span>비전 CPU 오프로드</span>
+                    <input type="checkbox" id="optOffload" checked />
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <!-- 실시간 예상 VRAM 미터 -->
+            <div class="vram-meter">
+              <div class="vram-meter-top">
+                <span class="mini-label">예상 피크 VRAM</span>
+                <span class="vram-nums" id="estVramText">계산 중...</span>
+              </div>
+              <div class="meter-track">
+                <div class="meter-fill" id="estVramBar" style="width: 0%"></div>
+              </div>
+              <div class="vram-warnings" id="estWarnings"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 하단 고정 실행 버튼 -->
+        <div class="sidebar-footer">
+          <button type="button" class="btn-primary" id="btnConvert" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="5 3 19 12 5 21 5 3"/>
+            </svg>
+            <span>SVG로 변환하기</span>
+          </button>
+          <button type="button" class="btn-danger hidden" id="btnCancel">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="6" y="6" width="12" height="12" rx="2"/>
+            </svg>
+            <span>변환 중단</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 우측 비주얼 캔버스 및 히스토리 영역 -->
+      <main class="stage-column">
+        <!-- 뷰어 상단 툴바 -->
+        <div class="viewer-toolbar">
+          <div class="segmented" id="viewModeTabs">
+            <button type="button" class="seg-btn active" data-mode="slider">슬라이더 비교</button>
+            <button type="button" class="seg-btn" data-mode="side">나란히 보기</button>
+            <button type="button" class="seg-btn" data-mode="svg">SVG 단독</button>
+            <button type="button" class="seg-btn" data-mode="code">SVG 코드</button>
+          </div>
+
+          <div class="toolbar-group" id="canvasControls">
+            <div class="zoom-controls">
+              <button type="button" class="icon-btn sm" id="btnZoomOut" title="축소">−</button>
+              <span class="zoom-label" id="zoomLabel">100%</span>
+              <button type="button" class="icon-btn sm" id="btnZoomIn" title="확대">+</button>
+              <button type="button" class="btn-mini" id="btnZoomReset" title="화면 맞춤">맞춤</button>
+            </div>
+
+            <div class="bg-controls" id="bgControls" title="SVG 캔버스 배경색">
+              <button type="button" class="bg-dot white active" data-bg="white" title="순백색 (기본)"></button>
+              <button type="button" class="bg-dot checker" data-bg="checker" title="투명 격자무늬"></button>
+              <button type="button" class="bg-dot dark" data-bg="dark" title="어두운 배경"></button>
+            </div>
+          </div>
+
+          <div class="toolbar-actions">
+            <button type="button" class="btn-secondary active-toggle" id="btnToggleLayers" title="레이어 패널 열기/닫기">
+              레이어 <span class="badge badge-accent" id="layerCountBadge">0</span>
+            </button>
+            <button type="button" class="btn-secondary" id="btnCopyCode" disabled>코드 복사</button>
+            <button type="button" class="btn-accent" id="btnDownloadSvg" disabled>SVG 다운로드</button>
+          </div>
+        </div>
+
+        <!-- 실시간 진행 배너 (작업 실행 중 표시) -->
+        <div class="progress-banner hidden" id="progressBanner">
+          <div class="progress-top">
+            <div class="progress-steps">
+              <span class="step-pill" data-step="preprocess">1. 전처리</span>
+              <span class="step-pill" data-step="loading">2. 모델 로드</span>
+              <span class="step-pill" data-step="prefill">3. 비전 분석</span>
+              <span class="step-pill" data-step="generating">4. SVG 생성</span>
+            </div>
+            <div class="progress-stats">
+              <span id="progTokens">0 토큰</span>
+              <span>·</span>
+              <span id="progSpeed">0.0 tok/s</span>
+              <span>·</span>
+              <span id="progElapsed">0.0초</span>
+            </div>
+          </div>
+          <div class="progress-msg-row">
+            <div class="spinner" aria-hidden="true"></div>
+            <span id="progMessage">준비 중...</span>
+          </div>
+          <pre class="live-code hidden" id="liveCodeTail"></pre>
+        </div>
+
+        <!-- 메인 캔버스 + 우측 레이어 인스펙터 -->
+        <div class="stage-body">
+          <div class="canvas-viewport bg-white" id="canvasViewport">
+          <!-- 빈 상태 -->
+          <div class="empty-stage" id="emptyStage">
+            <div class="empty-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14"/>
+                <rect x="3" y="3" width="18" height="18" rx="3"/>
+              </svg>
+            </div>
+            <h3>이미지를 선택하거나 하단 히스토리를 클릭하세요</h3>
+            <p>마우스 휠로 확대/축소하고 드래그해 패닝할 수 있으며, 슬라이더로 원본과 SVG를 픽셀 단위로 겹쳐 비교할 수 있습니다.</p>
+          </div>
+
+          <!-- 1) 슬라이더 비교 뷰 -->
+          <div class="view-slider hidden" id="viewSlider">
+            <div class="pan-zoom-layer" id="sliderPanZoom">
+              <div class="compare-frame" id="compareFrame">
+                <div class="input-overlay" id="sliderInputOverlay">
+                  <img id="sliderInputImg" class="layer-img" alt="원본 입력 이미지" draggable="false" />
+                </div>
+                <div class="svg-overlay" id="sliderSvgOverlay">
+                  <img id="sliderSvgImg" class="layer-img" alt="생성된 SVG" draggable="false" />
+                </div>
+                <div class="split-divider" id="splitDivider">
+                  <div class="split-line"></div>
+                  <div class="split-handle" title="좌우로 드래그하여 원본과 SVG 비교">⇄</div>
+                </div>
+                <span class="corner-tag left">원본 입력</span>
+                <span class="corner-tag right">생성된 SVG</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2) 나란히 보기 뷰 -->
+          <div class="view-side hidden" id="viewSide">
+            <div class="side-pane">
+              <span class="corner-tag left">원본 입력 (PNG)</span>
+              <div class="side-stage">
+                <img id="sideInputImg" class="synced-img" alt="원본 입력 이미지" draggable="false" />
+              </div>
+            </div>
+            <div class="side-pane">
+              <span class="corner-tag left">생성된 SVG (벡터)</span>
+              <div class="side-stage">
+                <img id="sideSvgImg" class="synced-img" alt="생성된 SVG" draggable="false" />
+              </div>
+            </div>
+          </div>
+
+          <!-- 3) SVG 단독 보기 뷰 -->
+          <div class="view-svg hidden" id="viewSvg">
+            <div class="pan-zoom-layer" id="soloPanZoom">
+              <div class="solo-frame">
+                <img id="soloSvgImg" class="layer-img" alt="생성된 SVG" draggable="false" />
+              </div>
+            </div>
+          </div>
+
+          <!-- 4) SVG 소스 코드 뷰 -->
+          <div class="view-code hidden" id="viewCode">
+            <div class="code-header">
+              <span id="codeStats">0줄 · 0 KB</span>
+              <a id="linkOpenCompare" href="#" target="_blank" class="btn-mini hidden">compare.html 새 탭</a>
+            </div>
+            <pre class="code-block"><code id="svgCodeContent"></code></pre>
+          </div>
+        </div>
+
+          <!-- 우측 레이어 인스펙터 패널 -->
+          <aside class="layer-panel" id="layerPanel">
+            <div class="layer-panel-header">
+              <div class="layer-title-row">
+                <h3>SVG 레이어</h3>
+                <span class="layer-summary" id="layerVisibleSummary">0 / 0</span>
+              </div>
+              <div class="layer-quick-actions">
+                <button type="button" class="btn-mini btn-ghost" id="btnLayersAll" disabled>전체 켜기</button>
+                <button type="button" class="btn-mini btn-ghost" id="btnLayersNone" disabled>전체 끄기</button>
+                <button type="button" class="btn-mini btn-ghost" id="btnLayersInvert" disabled>반전</button>
+              </div>
+            </div>
+
+            <div class="layer-list" id="layerList">
+              <div class="layer-empty">SVG 결과를 선택하면 레이어 목록이 표시됩니다.</div>
+            </div>
+
+            <div class="layer-panel-footer">
+              <button type="button" class="btn-secondary full-btn" id="btnExportSelectedSvg" disabled>
+                선택 레이어 조합 저장 (.svg)
+              </button>
+              <button type="button" class="btn-accent full-btn" id="btnExportLayersZip" disabled>
+                개별 레이어 ZIP 내보내기 (.zip)
+              </button>
+              <button type="button" class="btn-mini full-btn" id="btnSaveLayersLocal" disabled>
+                outputs/.../layers 폴더에 바로 분리 저장
+              </button>
+            </div>
+          </aside>
+        </div>
+
+        <!-- 선택 결과 메트릭 바 -->
+        <div class="metrics-bar" id="metricsBar">
+          <div class="metrics-left">
+            <span class="metric-title" id="metricName">선택된 결과 없음</span>
+            <span class="badge hidden" id="metricStatusBadge"></span>
+          </div>
+          <div class="metrics-chips" id="metricsChips"></div>
+        </div>
+
+        <!-- 하단 변환 히스토리 갤러리 -->
+        <section class="history-strip">
+          <div class="history-header">
+            <span class="mini-label">변환 히스토리</span>
+            <button type="button" class="btn-mini btn-ghost" id="btnRefreshHistory">새로고침</button>
+          </div>
+          <div class="history-list" id="historyList">
+            <span class="muted">히스토리를 불러오는 중...</span>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 토스트 알림 컨테이너 -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/app.js?v=2"></script>
+</body>
+</html>
