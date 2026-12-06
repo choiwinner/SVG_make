@@ -11,19 +11,31 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from svg_make.postprocess import extract_and_validate_svg, write_compare_html
-from svg_make.preprocess import prepare_image
+from svg_make.preprocess import PreprocessOptions, prepare_image_with_meta
 from svg_make.profiles import Profile, estimate_memory_gb, select_profile
 
 
-def _make_cancel_stopping_criteria(cancel_event: threading.Event) -> Any:
-    """추론 시점에만 transformers를 지연 임포트하여 GUI 서버 기동 속도를 높인다."""
+def _make_stopping_criteria(
+    cancel_event: threading.Event,
+    *,
+    on_loop_detected: Callable[[int, int], None] | None = None,
+) -> tuple[Any, Any]:
+    """사용자 취소 및 반복 루프 조기 중단 StoppingCriteriaList를 지연 생성한다."""
     from transformers import StoppingCriteria, StoppingCriteriaList
+
+    from svg_make.generation import RepetitionLoopStoppingCriteria
 
     class _CancelStoppingCriteria(StoppingCriteria):
         def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
             return cancel_event.is_set()
 
-    return StoppingCriteriaList([_CancelStoppingCriteria()])
+    loop_guard = RepetitionLoopStoppingCriteria(
+        min_window=160,
+        max_period=24,
+        check_every=8,
+        on_detected=on_loop_detected,
+    )
+    return StoppingCriteriaList([_CancelStoppingCriteria(), loop_guard]), loop_guard
 
 
 def _make_callback_streamer(
@@ -88,6 +100,7 @@ def get_gpu_status() -> dict[str, Any]:
             "bf16_supported": False,
             "total_gb": 0.0,
             "free_gb": 0.0,
+            "effective_free_gb": 0.0,
             "allocated_gb": 0.0,
             "reserved_gb": 0.0,
             "recommended_profile": None,
@@ -100,8 +113,11 @@ def get_gpu_status() -> dict[str, Any]:
     free_gb = free_bytes / (1024**3)
     alloc_gb = torch.cuda.memory_allocated(0) / (1024**3)
     reserved_gb = torch.cuda.memory_reserved(0) / (1024**3)
+    # 이미 이 프로세스가 모델 캐시로 점유 중인 reserved VRAM은 재사용/교체 해제 대상이므로
+    # 프로파일 자동 선택용 실효 여유 VRAM에 합산한다.
+    effective_free_gb = min(total_gb, free_gb + reserved_gb)
 
-    profile, warnings = select_profile(total_gb=total_gb, free_gb=free_gb)
+    profile, warnings = select_profile(total_gb=total_gb, free_gb=effective_free_gb)
     return {
         "available": True,
         "gpu_name": props.name,
@@ -109,6 +125,7 @@ def get_gpu_status() -> dict[str, Any]:
         "bf16_supported": bool(torch.cuda.is_bf16_supported()),
         "total_gb": round(total_gb, 2),
         "free_gb": round(free_gb, 2),
+        "effective_free_gb": round(effective_free_gb, 2),
         "allocated_gb": round(alloc_gb, 2),
         "reserved_gb": round(reserved_gb, 2),
         "recommended_profile": {
@@ -246,6 +263,7 @@ class SvgEngine:
             "top_p": 1.0,
             "streamer": None,
             "stopping_criteria": None,
+            "kv_cache_chunk_size": 1024 if profile.name == "P6" else 2048,
         }
         self._wrap_generate_with_cancel(model)
 
@@ -291,6 +309,9 @@ class SvgEngine:
         resolution: int = 2048,
         temperature: float = 0.0,
         top_p: float = 1.0,
+        preprocess_options: PreprocessOptions | None = None,
+        hybrid_guide: bool = False,
+        hybrid_strip_text: bool = True,
         cancel_event: threading.Event | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -315,19 +336,80 @@ class SvgEngine:
                         "message": f"이미지 전처리 중 ({resolution}×{resolution} 패딩)...",
                     }
                 )
-            input_png = prepare_image(
-                image_path, out_dir / "input.png", resolution=resolution
-            )
+            base_pre = preprocess_options or PreprocessOptions()
+            hybrid_cropped_rgb: Any = None
+            hybrid_pad_layout: Any = None
+            hybrid_cond_img: Any = None
+
+            if hybrid_guide:
+                from PIL import Image as PilImage
+
+                from svg_make.hybrid import (
+                    pad_image_exact,
+                    prepare_hybrid_ai_conditioning_image,
+                )
+
+                crop_pre = PreprocessOptions(
+                    auto_crop=base_pre.auto_crop,
+                    enhance_lines=False,
+                    invert_dark_bg=base_pre.invert_dark_bg,
+                    upscale_low_res=False,
+                    pad_to_square=False,
+                    crop_tolerance=base_pre.crop_tolerance,
+                    crop_margin_ratio=base_pre.crop_margin_ratio,
+                    crop_min_margin_px=base_pre.crop_min_margin_px,
+                    roi_box=base_pre.roi_box,
+                )
+                with TemporaryDirectory() as pre_tmp:
+                    cropped_tmp, pre_meta = prepare_image_with_meta(
+                        image_path,
+                        Path(pre_tmp) / "cropped.png",
+                        resolution=resolution,
+                        options=crop_pre,
+                    )
+                    with PilImage.open(cropped_tmp) as cim:
+                        hybrid_cropped_rgb = cim.convert("RGB").copy()
+
+                padded_orig, hybrid_pad_layout = pad_image_exact(
+                    hybrid_cropped_rgb, resolution
+                )
+                input_png = out_dir / "input.png"
+                padded_orig.save(input_png, format="PNG")
+                hybrid_cond_img, _ = prepare_hybrid_ai_conditioning_image(
+                    hybrid_cropped_rgb, resolution
+                )
+                pre_meta["pad_to_square"] = True
+                pre_meta["hybrid_guide"] = True
+                pre_meta["cel_shaded"] = True
+                pre_meta["final_size"] = [resolution, resolution]
+            else:
+                # 사진 프리셋(temperature > 0)에서는 UnsharpMask 선명화가 표면 노이즈를 증폭시키므로 비활성화한다.
+                eff_enhance = base_pre.enhance_lines and (temperature <= 0.0)
+                ai_pre = PreprocessOptions(
+                    auto_crop=base_pre.auto_crop,
+                    enhance_lines=eff_enhance,
+                    invert_dark_bg=base_pre.invert_dark_bg,
+                    upscale_low_res=False,
+                    pad_to_square=True,
+                    crop_tolerance=base_pre.crop_tolerance,
+                    crop_margin_ratio=base_pre.crop_margin_ratio,
+                    crop_min_margin_px=base_pre.crop_min_margin_px,
+                    roi_box=base_pre.roi_box,
+                )
+                input_png, pre_meta = prepare_image_with_meta(
+                    image_path, out_dir / "input.png", resolution=resolution, options=ai_pre
+                )
 
             self._ensure_loaded(model_dir, profile, on_progress=on_progress)
 
             if cancel.is_set():
                 raise InterruptedError("변환 시작 전 사용자에 의해 취소되었습니다.")
 
-            if profile.offload_vision:
-                ensure_vision_on_gpu(self._model)
+            # 6GB/8GB GPU에서 2회차 실행 시 비전 타워를 GPU로 올리기 전에 캐시를 먼저 비운다.
             gc.collect()
             torch.cuda.empty_cache()
+            if profile.offload_vision:
+                ensure_vision_on_gpu(self._model)
             torch.cuda.reset_peak_memory_stats()
 
             if on_progress:
@@ -338,6 +420,20 @@ class SvgEngine:
                     }
                 )
 
+            def _on_loop(period: int, repeats: int) -> None:
+                if on_progress:
+                    on_progress(
+                        {
+                            "stage": "generating",
+                            "message": (
+                                f"동일 토큰 반복 루프 감지(주기 {period}×{repeats}회) — 안전 중단 중..."
+                            ),
+                        }
+                    )
+
+            criteria, loop_guard = _make_stopping_criteria(
+                cancel, on_loop_detected=_on_loop
+            )
             streamer = _make_callback_streamer(
                 self._tokenizer,
                 raw_path,
@@ -348,7 +444,8 @@ class SvgEngine:
                 temperature=temperature,
                 top_p=top_p,
                 streamer=streamer,
-                stopping_criteria=_make_cancel_stopping_criteria(cancel),
+                stopping_criteria=criteria,
+                kv_cache_chunk_size=1024 if profile.name == "P6" else 2048,
             )
 
             status = "running"
@@ -358,11 +455,15 @@ class SvgEngine:
 
             try:
                 with TemporaryDirectory() as tmpdir:
+                    infer_image_path = input_png
+                    if hybrid_cond_img is not None:
+                        infer_image_path = Path(tmpdir) / "hybrid_ai_input.png"
+                        hybrid_cond_img.save(infer_image_path, format="PNG")
                     with torch.inference_mode():
                         raw_output = self._model.infer(
                             self._tokenizer,
                             prompt="<image> SVG:",
-                            image_file=str(input_png),
+                            image_file=str(infer_image_path),
                             output_path=tmpdir,
                             base_size=resolution,
                             image_size=resolution,
@@ -397,9 +498,17 @@ class SvgEngine:
             else:
                 tokens_per_sec = 0.0
 
+            hybrid_meta: dict[str, Any] | None = None
             if cancel.is_set() and status not in ("oom",):
                 status = "cancelled"
                 error_msg = "사용자에 의해 변환이 중단되었습니다. 부분 출력이 raw.txt에 보존됩니다."
+            elif loop_guard.triggered and status not in ("oom", "error"):
+                status = "repetition_loop"
+                error_msg = (
+                    f"AI 생성 중 동일 패턴(주기 {loop_guard.period}토큰 × {loop_guard.repeats}회) 반복 루프가 "
+                    "감지되어 자동 중단했습니다. 실사 사진이나 복잡한 이미지에서는 AI '사진 · 일러스트 (Temp 0.6)' "
+                    "또는 VTracer 'PPT 기술 일러스트' 프리셋을 사용해 주세요."
+                )
             elif status not in ("oom", "error"):
                 if raw_output and raw_path.stat().st_size == 0:
                     raw_path.write_text(raw_output, encoding="utf-8")
@@ -408,6 +517,24 @@ class SvgEngine:
                 )
                 svg_text, status, error_msg = extract_and_validate_svg(text_for_parse)
                 if status == "ok" and svg_text is not None:
+                    if hybrid_guide and hybrid_cropped_rgb is not None and hybrid_pad_layout is not None:
+                        from svg_make.hybrid import compose_hybrid_svg
+
+                        if on_progress:
+                            on_progress(
+                                {
+                                    "stage": "generating",
+                                    "message": "정밀 실루엣 클리핑 및 2단계 외곽선 하이브리드 합성 중...",
+                                }
+                            )
+                        svg_text, hybrid_meta = compose_hybrid_svg(
+                            svg_text,
+                            hybrid_cropped_rgb,
+                            hybrid_pad_layout,
+                            clip_to_silhouette=True,
+                            strip_ai_text=hybrid_strip_text,
+                            add_precision_lineart=True,
+                        )
                     svg_path.write_text(svg_text, encoding="utf-8")
                     write_compare_html(
                         out_dir, title=f"{image_path.name} → SVG 비교"
@@ -416,6 +543,9 @@ class SvgEngine:
             sysmem_warning = (peak_reserved_gb / max(total_gb, 1e-6)) > 0.95
 
             run_meta: dict[str, Any] = {
+                "engine": "ai",
+                "hybrid_guide": bool(hybrid_guide),
+                "hybrid": hybrid_meta,
                 "input_image": str(image_path),
                 "output_dir": str(out_dir),
                 "profile": profile.name,
@@ -431,6 +561,7 @@ class SvgEngine:
                 "peak_reserved_gb": round(peak_reserved_gb, 3),
                 "total_vram_gb": round(total_gb, 3),
                 "sysmem_warning": sysmem_warning,
+                "preprocess": pre_meta,
                 "status": status,
                 "error": error_msg,
                 "gpu_name": gpu_name,

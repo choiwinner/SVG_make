@@ -8,10 +8,73 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 _SVG_PATTERN = re.compile(r"<svg\b.*?</svg>", re.DOTALL)
+_INVALID_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_BARE_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)")
+_UNCLOSED_ATTR_BEFORE_CLOSE_RE = re.compile(
+    r'<([A-Za-z_][\w:.-]*)(\b[^<>]*?\s+([A-Za-z_:][\w:.-]*)\s*=\s*"([^"<>]*))</\1>'
+)
+_START_TAG_RE = re.compile(r"<([A-Za-z_][\w:.-]*)(\s[^>]*?)?(/?)>", re.DOTALL)
+_ATTR_RE = re.compile(
+    r'([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.DOTALL
+)
+
+
+def _deduplicate_tag_attrs(svg: str) -> str:
+    """단일 XML 시작 태그 내 중복 속성(예: fill 두 번 선언)이 있으면 마지막 값만 유지한다."""
+
+    def _fix_tag(match: re.Match[str]) -> str:
+        tag = match.group(1)
+        attr_str = match.group(2) or ""
+        self_close = match.group(3) or ""
+        if not attr_str.strip():
+            return match.group(0)
+        attrs = list(_ATTR_RE.finditer(attr_str))
+        if len(attrs) < 2:
+            return match.group(0)
+        seen: dict[str, int] = {}
+        for idx, am in enumerate(attrs):
+            seen[am.group(1)] = idx
+        if len(seen) == len(attrs):
+            return match.group(0)
+        rebuilt: list[str] = []
+        for idx, am in enumerate(attrs):
+            if seen[am.group(1)] == idx:
+                rebuilt.append(am.group(0))
+        return f"<{tag} {' '.join(rebuilt)}{self_close}>"
+
+    return _START_TAG_RE.sub(_fix_tag, svg)
+
+
+def repair_svg_xml(svg: str) -> str:
+    """AI 생성 SVG에서 자주 발생하는 경미한 XML 구문 오류를 보수적으로 자동 보정한다.
+
+    구조적 태그 불일치(예: 닫히지 않은 `<rect>` 등)는 임의로 고치지 않으며,
+    아래 4가지 명확한 구문 오타만 안전하게 교정한다:
+      1. XML 1.0 비허용 제어 문자 제거
+      2. 이스케이프되지 않은 단독 `&` -> `&amp;`
+      3. 닫는 태그 직전의 미종료 속성 따옴표 (예: `<text ... data-ocr="HOT</text>`)
+      4. 단일 시작 태그 내 중복 속성 정리
+    """
+    fixed = _INVALID_XML_CTRL_RE.sub("", svg)
+    fixed = _BARE_AMP_RE.sub("&amp;", fixed)
+
+    def _fix_unclosed_attr(m: re.Match[str]) -> str:
+        tag = m.group(1)
+        head = m.group(2)
+        val = m.group(4)
+        inner = val if tag.lower() in ("text", "tspan") else ""
+        return f'<{tag}{head}">{inner}</{tag}>'
+
+    fixed = _UNCLOSED_ATTR_BEFORE_CLOSE_RE.sub(_fix_unclosed_attr, fixed)
+    fixed = _deduplicate_tag_attrs(fixed)
+    return fixed
 
 
 def extract_and_validate_svg(raw_text: str) -> tuple[str | None, str, str | None]:
     """생성된 텍스트에서 `<svg>...</svg>`를 추출하고 XML 구문을 검증한다.
+
+    엄격 파싱이 실패하면 경미한 구문 오류에 한해 자동 보정을 1회 시도하고,
+    보정 결과가 엄격 XML 파싱을 통과할 때만 정상(`ok`)으로 채택한다.
 
     Returns:
         (svg_text, status, error_message)
@@ -26,10 +89,16 @@ def extract_and_validate_svg(raw_text: str) -> tuple[str | None, str, str | None
     svg = match.group()
     try:
         ElementTree.fromstring(svg)
-    except ElementTree.ParseError as exc:
-        return None, "invalid_xml", f"SVG XML 구문 검증 실패: {exc}"
-
-    return svg, "ok", None
+        return svg, "ok", None
+    except ElementTree.ParseError as orig_exc:
+        repaired = repair_svg_xml(svg)
+        if repaired != svg:
+            try:
+                ElementTree.fromstring(repaired)
+                return repaired, "ok", None
+            except ElementTree.ParseError:
+                pass
+        return None, "invalid_xml", f"SVG XML 구문 검증 실패: {orig_exc}"
 
 
 def write_compare_html(

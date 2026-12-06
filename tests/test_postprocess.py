@@ -58,3 +58,22 @@ def test_write_compare_html(tmp_path: Path) -> None:
     assert "input.png" in content
     assert "output.svg" in content
     assert "차트 비교" in content
+
+
+def test_extract_repairs_unclosed_attr_bare_amp_and_duplicate_attrs() -> None:
+    """AI 출력의 미종료 속성 따옴표, 단독 &, 중복 속성은 안전하게 자동 보정되어 ok를 반환해야 한다."""
+    raw = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512">'
+        '<g id="labels">'
+        '<path d="M0 0H100" fill="#111" fill="#222"/>'
+        '<text x="50" y="60">R&D Socket</text>'
+        '<text x="50" y="90" data-ocr="HOT</text>'
+        "</g></svg>"
+    )
+    svg, status, err = extract_and_validate_svg(raw)
+    assert status == "ok"
+    assert err is None
+    assert svg is not None
+    assert "R&amp;D Socket" in svg
+    assert 'data-ocr="HOT">HOT</text>' in svg
+    assert 'fill="#222"' in svg

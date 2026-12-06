@@ -5,16 +5,32 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import sys
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from svg_make.generation import TEMPERATURE_PRESETS, Utf8FileStreamer, wrap_generate
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "garbage_collection_threshold:0.8,max_split_size_mb:128",
+)
+# 폐쇄망(오프라인) 환경에서 Hugging Face Hub 네트워크 조회 및 타임아웃 지연을 차단
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+from svg_make.generation import (
+    TEMPERATURE_PRESETS,
+    RepetitionLoopStoppingCriteria,
+    Utf8FileStreamer,
+    wrap_generate,
+)
 from svg_make.layers import save_split_layers
 from svg_make.postprocess import extract_and_validate_svg, write_compare_html
-from svg_make.preprocess import prepare_image
+from svg_make.ppt_export import sanitize_svg_for_ppt
+from svg_make.preprocess import PreprocessOptions, prepare_image_with_meta
 from svg_make.profiles import (
     PROFILES,
     Profile,
@@ -22,6 +38,7 @@ from svg_make.profiles import (
     estimate_memory_gb,
     select_profile,
 )
+from svg_make.tracer import TRACE_PRESETS, trace_image
 
 SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
@@ -138,11 +155,103 @@ def _build_parser() -> argparse.ArgumentParser:
         help="모델을 로드하지 않고 GPU 정보, 선택된 프로파일, 예상 VRAM만 출력",
     )
     parser.add_argument(
+        "--engine",
+        choices=("ai", "vtracer"),
+        default="ai",
+        help="변환 엔진 선택: ai(Unlimited-SVG GPU) 또는 vtracer(정밀 트레이싱 CPU)",
+    )
+    parser.add_argument(
+        "--trace-preset",
+        choices=tuple(TRACE_PRESETS.keys()),
+        default="cad_color",
+        help="VTracer 프리셋 (cad_color / cad_bw / ppt_illustration / ppt_photo / ppt_lineart / detailed_color)",
+    )
+    parser.add_argument(
+        "--trace-mode",
+        choices=("spline", "polygon", "pixel"),
+        default=None,
+        help="VTracer 곡선 모드 덮어쓰기",
+    )
+    parser.add_argument(
+        "--filter-speckle",
+        type=int,
+        default=None,
+        help="VTracer 잡티 제거 최소 픽셀 크기",
+    )
+    parser.add_argument(
+        "--max-colors",
+        type=int,
+        default=None,
+        help="VTracer 최대 색상 수 제한",
+    )
+    parser.add_argument(
+        "--drop-background",
+        action="store_true",
+        help="VTracer 출력에서 배경 레이어를 제거(투명 배경 SVG)",
+    )
+    parser.add_argument(
+        "--no-group-colors",
+        action="store_true",
+        help="VTracer 출력의 색상별 자동 <g> 레이어 그룹핑 비활성화",
+    )
+    parser.add_argument(
+        "--auto-crop",
+        action="store_true",
+        help="변환 전 이미지의 단색/다크 여백 자동 크롭",
+    )
+    parser.add_argument(
+        "--enhance-lines",
+        action="store_true",
+        help="도면 얇은 선 선명화 및 저해상도 보강",
+    )
+    parser.add_argument(
+        "--invert-dark",
+        action="store_true",
+        help="AutoCAD 다크 배경을 흰 배경·고대비 선으로 자동 반전",
+    )
+    parser.add_argument(
         "--split-layers",
         action="store_true",
         help="생성된 SVG의 최상위 레이어(<g id=...>)를 outputs/<stem>/layers/에 개별 SVG로 추가 저장",
     )
+    parser.add_argument(
+        "--roi",
+        type=str,
+        default=None,
+        help="정규화 크롭 영역 X,Y,W,H (0~1 범위, 예: 0.1,0.1,0.8,0.8)",
+    )
+    parser.add_argument(
+        "--ppt-svg",
+        action="store_true",
+        help="PowerPoint 호환 정리 SVG(output_ppt.svg)를 추가 저장",
+    )
+    parser.add_argument(
+        "--hybrid-guide",
+        action="store_true",
+        help="AI 모드에서 정밀 실루엣 클리핑 + 2단계 외곽선·고대비 마킹 하이브리드 합성 적용",
+    )
+    parser.add_argument(
+        "--keep-ai-text",
+        action="store_true",
+        help="--hybrid-guide 사용 시 AI가 생성한 <text> 요소를 제거하지 않고 유지",
+    )
     return parser
+
+
+def _parse_roi_arg(raw: str | None) -> tuple[float, float, float, float] | None:
+    if raw is None or not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--roi는 X,Y,W,H 4개 숫자여야 합니다 (예: 0.1,0.1,0.8,0.8).")
+    rx, ry, rw, rh = (float(p) for p in parts)
+    rx = max(0.0, min(0.99, rx))
+    ry = max(0.0, min(0.99, ry))
+    rw = max(0.0, min(1.0 - rx, rw))
+    rh = max(0.0, min(1.0 - ry, rh))
+    if rw < 0.02 or rh < 0.02:
+        raise ValueError("--roi 영역이 너무 작습니다(최소 0.02 이상).")
+    return (rx, ry, rw, rh)
 
 
 def _print_dry_run(
@@ -185,9 +294,56 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         images = _collect_images(args.input_path)
+        roi_box = _parse_roi_arg(args.roi)
     except Exception as exc:
         print(f"[오류] {exc}", file=sys.stderr)
         return 1
+
+    # VTracer 정밀 트레이싱 엔진 경로 (GPU·모델 로드 불필요)
+    if args.engine == "vtracer":
+        pre_opts = PreprocessOptions(
+            auto_crop=args.auto_crop,
+            enhance_lines=args.enhance_lines,
+            invert_dark_bg=args.invert_dark,
+            upscale_low_res=args.enhance_lines,
+            pad_to_square=False,
+            roi_box=roi_box,
+        )
+        for idx, img_path in enumerate(images, start=1):
+            out_dir = args.out / img_path.stem
+            print(f"\n[{idx}/{len(images)}] VTracer 정밀 트레이싱: {img_path} -> {out_dir}")
+            meta = trace_image(
+                image_path=img_path,
+                out_dir=out_dir,
+                preset_name=args.trace_preset,
+                mode_override=args.trace_mode,
+                filter_speckle=args.filter_speckle,
+                max_colors=args.max_colors,
+                group_by_color=not args.no_group_colors,
+                drop_background=args.drop_background,
+                preprocess_options=pre_opts,
+            )
+            svg_path = out_dir / "output.svg"
+            if args.split_layers and svg_path.is_file():
+                saved_layers = save_split_layers(
+                    svg_path.read_text(encoding="utf-8"), out_dir / "layers"
+                )
+                print(
+                    f"  [레이어 분리] {len(saved_layers)}개 레이어 저장됨: {out_dir / 'layers'}"
+                )
+            if args.ppt_svg and svg_path.is_file():
+                ppt_svg, ppt_stats = sanitize_svg_for_ppt(
+                    svg_path.read_text(encoding="utf-8"),
+                    remove_background=args.drop_background,
+                )
+                ppt_path = out_dir / "output_ppt.svg"
+                ppt_path.write_text(ppt_svg, encoding="utf-8")
+                print(f"  [PPT SVG] 저장됨: {ppt_path} ({ppt_stats})")
+            print(
+                f"[완료] SVG 저장됨: {svg_path} "
+                f"({meta['path_count']:,}개 패스, {meta['layer_count']}개 레이어, {meta['seconds']:.2f}초)"
+            )
+        return 0
 
     import torch
 
@@ -291,33 +447,92 @@ def main(argv: list[str] | None = None) -> int:
         "temperature": temperature,
         "top_p": args.top_p,
         "streamer": None,
+        # 6GB GPU(P6)는 1024토큰 청크(~60MiB)로 순간 리사이즈 마진을 더 보수적으로 유지
+        "kv_cache_chunk_size": 1024 if profile.name == "P6" else 2048,
     }
     wrap_generate(model, gen_state)
 
     any_failed = False
 
+    ai_pre_opts = PreprocessOptions(
+        auto_crop=args.auto_crop,
+        enhance_lines=args.enhance_lines and (temperature <= 0.0),
+        invert_dark_bg=args.invert_dark,
+        upscale_low_res=False,
+        pad_to_square=True,
+        roi_box=roi_box,
+    )
+
     for idx, img_path in enumerate(images, start=1):
         out_dir = args.out / img_path.stem
         out_dir.mkdir(parents=True, exist_ok=True)
-        input_png = prepare_image(
-            img_path, out_dir / "input.png", resolution=args.resolution
-        )
+        hybrid_cropped_rgb: Any = None
+        hybrid_pad_layout: Any = None
+        hybrid_cond_img: Any = None
+
+        if args.hybrid_guide:
+            from PIL import Image as PilImage
+
+            from svg_make.hybrid import (
+                pad_image_exact,
+                prepare_hybrid_ai_conditioning_image,
+            )
+
+            crop_pre = PreprocessOptions(
+                auto_crop=args.auto_crop,
+                enhance_lines=False,
+                invert_dark_bg=args.invert_dark,
+                upscale_low_res=False,
+                pad_to_square=False,
+                roi_box=roi_box,
+            )
+            with TemporaryDirectory() as pre_tmp:
+                cropped_tmp, _ = prepare_image_with_meta(
+                    img_path,
+                    Path(pre_tmp) / "cropped.png",
+                    resolution=args.resolution,
+                    options=crop_pre,
+                )
+                with PilImage.open(cropped_tmp) as cim:
+                    hybrid_cropped_rgb = cim.convert("RGB").copy()
+            padded_orig, hybrid_pad_layout = pad_image_exact(
+                hybrid_cropped_rgb, args.resolution
+            )
+            input_png = out_dir / "input.png"
+            padded_orig.save(input_png, format="PNG")
+            hybrid_cond_img, _ = prepare_hybrid_ai_conditioning_image(
+                hybrid_cropped_rgb, args.resolution
+            )
+        else:
+            input_png, _ = prepare_image_with_meta(
+                img_path,
+                out_dir / "input.png",
+                resolution=args.resolution,
+                options=ai_pre_opts,
+            )
         raw_path = out_dir / "raw.txt"
         svg_path = out_dir / "output.svg"
         run_json_path = out_dir / "run.json"
 
         print(f"\n[{idx}/{len(images)}] 처리 시작: {img_path} -> {out_dir}")
 
-        if profile.offload_vision:
-            ensure_vision_on_gpu(model)
+        # 6GB/8GB GPU에서 2회차 실행 시 비전 타워를 GPU로 올리기 전에 직전 캐시를 먼저 정리한다.
         gc.collect()
         torch.cuda.empty_cache()
+        if profile.offload_vision:
+            ensure_vision_on_gpu(model)
         torch.cuda.reset_peak_memory_stats()
 
+        from transformers import StoppingCriteriaList
+
+        loop_guard = RepetitionLoopStoppingCriteria(
+            min_window=160, max_period=24, check_every=8
+        )
         streamer = Utf8FileStreamer(tokenizer, raw_path, log_every=500)
         gen_state["streamer"] = streamer
+        gen_state["stopping_criteria"] = StoppingCriteriaList([loop_guard])
 
-        status = "error"
+        status = "running"
         error_msg: str | None = None
         raw_output = ""
         t0 = time.perf_counter()
@@ -325,11 +540,15 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             with TemporaryDirectory() as tmpdir:
+                infer_img = input_png
+                if hybrid_cond_img is not None:
+                    infer_img = Path(tmpdir) / "hybrid_ai_input.png"
+                    hybrid_cond_img.save(infer_img, format="PNG")
                 with torch.inference_mode():
                     raw_output = model.infer(
                         tokenizer,
                         prompt="<image> SVG:",
-                        image_file=str(input_png),
+                        image_file=str(infer_img),
                         output_path=tmpdir,
                         base_size=args.resolution,
                         image_size=args.resolution,
@@ -368,7 +587,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             tokens_per_sec = 0.0
 
-        if status not in ("oom", "interrupted"):
+        if loop_guard.triggered and status not in ("oom", "interrupted"):
+            status = "repetition_loop"
+            error_msg = (
+                f"AI 생성 중 동일 패턴(주기 {loop_guard.period}토큰 × {loop_guard.repeats}회) "
+                "반복 루프가 감지되어 자동 중단했습니다. 실사 사진에는 --preset photo(Temp 0.6) "
+                "또는 --engine vtracer --trace-preset ppt_photo를 권장합니다."
+            )
+            any_failed = True
+            print(f"[자동 중단] {error_msg} (부분 출력: {raw_path})", file=sys.stderr)
+        elif status not in ("oom", "interrupted"):
             # 정상 종료 시 스트리머 파일이 비어 있으면 반환값으로 보강
             if raw_output and raw_path.stat().st_size == 0:
                 raw_path.write_text(raw_output, encoding="utf-8")
@@ -377,6 +605,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             svg_text, status, error_msg = extract_and_validate_svg(text_for_parse)
             if status == "ok" and svg_text is not None:
+                if (
+                    args.hybrid_guide
+                    and hybrid_cropped_rgb is not None
+                    and hybrid_pad_layout is not None
+                ):
+                    from svg_make.hybrid import compose_hybrid_svg
+
+                    svg_text, h_stats = compose_hybrid_svg(
+                        svg_text,
+                        hybrid_cropped_rgb,
+                        hybrid_pad_layout,
+                        clip_to_silhouette=True,
+                        strip_ai_text=not args.keep_ai_text,
+                        add_precision_lineart=True,
+                    )
+                    print(f"  [하이브리드 합성] {h_stats}")
                 svg_path.write_text(svg_text, encoding="utf-8")
                 write_compare_html(out_dir, title=f"{img_path.name} → SVG 비교")
                 if args.split_layers:
@@ -384,6 +628,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"  [레이어 분리] {len(saved_layers)}개 레이어 저장됨: {out_dir / 'layers'}"
                     )
+                if args.ppt_svg:
+                    ppt_svg, ppt_stats = sanitize_svg_for_ppt(
+                        svg_text, remove_background=args.drop_background
+                    )
+                    ppt_path = out_dir / "output_ppt.svg"
+                    ppt_path.write_text(ppt_svg, encoding="utf-8")
+                    print(f"  [PPT SVG] 저장됨: {ppt_path} ({ppt_stats})")
                 print(
                     f"[완료] SVG 저장됨: {svg_path} "
                     f"({new_tokens:,} 토큰, {elapsed:.1f}초, {tokens_per_sec:.1f} tok/s)"

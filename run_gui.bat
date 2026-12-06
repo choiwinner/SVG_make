@@ -4,9 +4,12 @@ setlocal
 cd /d "%~dp0"
 set PYTHONUTF8=1
 set PYTORCH_CUDA_ALLOC_CONF=garbage_collection_threshold:0.8,max_split_size_mb:128
+set HF_HUB_OFFLINE=1
+set TRANSFORMERS_OFFLINE=1
+set HF_HUB_DISABLE_TELEMETRY=1
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [오류] 가상환경(.venv)이 없습니다. 먼저 'uv sync --python 3.12'를 실행해 주세요.
+    echo [오류] 가상환경^(.venv^)이 없습니다. 먼저 'uv sync --python 3.12'를 실행해 주세요.
     pause
     exit /b 1
 )

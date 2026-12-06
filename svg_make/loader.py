@@ -53,6 +53,7 @@ def load_model(
     *,
     skip_modules: list[str] | None = None,
     device_index: int = 0,
+    local_files_only: bool = True,
 ) -> tuple[Any, Any]:
     """지정된 양자화 모드로 Unlimited-SVG 토크나이저와 모델을 GPU에 로드한다.
 
@@ -61,17 +62,30 @@ def load_model(
         quant: "nf4" | "int8" | "bf16".
         skip_modules: 양자화에서 제외할 모듈 이름 패턴 목록. None이면 SKIP_EXPERTS_ONLY 사용.
         device_index: CUDA GPU 인덱스 (기본값: 0).
+        local_files_only: 폐쇄망/오프라인 환경에서 Hugging Face Hub 접속 시도를 차단 (기본값: True).
 
     Returns:
         (tokenizer, model) 튜플.
     """
-    model_path = str(model_dir)
+    model_path_obj = Path(model_dir)
+    if not model_path_obj.exists():
+        raise FileNotFoundError(
+            f"로컬 모델 디렉터리를 찾을 수 없습니다: {model_path_obj}\n"
+            "먼저 scripts/download_model.ps1로 모델을 다운로드하거나, "
+            "폐쇄망 환경에서는 models/Unlimited-SVG 폴더를 수동 반입해 주세요."
+        )
+    model_path = str(model_path_obj)
     check_safetensors_metadata(model_path)
 
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path,
+        trust_remote_code=True,
+        local_files_only=local_files_only,
+    )
 
     kwargs: dict[str, Any] = {
         "trust_remote_code": True,
+        "local_files_only": local_files_only,
         "use_safetensors": True,
         "torch_dtype": torch.bfloat16,
         "attn_implementation": "eager",

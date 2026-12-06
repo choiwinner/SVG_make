@@ -152,3 +152,117 @@ def test_engine_initial_status_allows_svg_extraction() -> None:
     src = inspect.getsource(engine.SvgEngine.convert)
     assert 'status = "running"' in src
     assert 'elif status not in ("oom", "error"):' in src
+
+
+def test_gui_vtracer_convert_endpoint(tmp_path: Path) -> None:
+    """POST /api/convert?engine=vtracer가 GPU/모델 없이도 SVG·레이어·히스토리를 생성해야 한다."""
+    import time
+    from PIL import Image, ImageDraw
+
+    ws = _setup_workspace(tmp_path)
+    img = Image.new("RGB", (200, 160), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([40, 30, 160, 130], outline=(0, 0, 0), width=4)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+
+    app = create_app(workspace_dir=ws)
+    client = TestClient(app)
+
+    res = client.post(
+        "/api/convert",
+        files={"file": ("bracket.png", buf.getvalue(), "image/png")},
+        data={
+            "engine": "vtracer",
+            "trace_preset": "cad_bw",
+            "auto_crop": "true",
+            "enhance_lines": "true",
+            "group_by_color": "true",
+        },
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["engine"] == "vtracer"
+    out_id = payload["out_id"]
+
+    # 백그라운드 스레드 완료 대기 (최대 5초)
+    for _ in range(50):
+        st = client.get("/api/status").json()
+        if st["active_job"] is None:
+            break
+        time.sleep(0.1)
+
+    history = client.get("/api/history").json()
+    match = next((h for h in history if h["id"] == out_id), None)
+    assert match is not None
+    assert match["name"] == "bracket.png"
+    assert match["status"] == "ok"
+    assert match["has_svg"] is True
+    assert match["meta"]["engine"] == "vtracer"
+
+    res_layers = client.get("/api/layers", params={"item_id": out_id})
+    assert res_layers.status_code == 200
+    assert res_layers.json()["count"] >= 1
+
+
+def test_gui_ppt_svg_export_and_roi_convert(tmp_path: Path) -> None:
+    """POST /api/export/ppt-svg 및 ROI가 포함된 ppt_photo 변환이 정상 동작해야 한다."""
+    import time
+    from PIL import Image, ImageDraw
+
+    ws = _setup_workspace(tmp_path)
+    app = create_app(workspace_dir=ws)
+    client = TestClient(app)
+
+    # /api/status에 신규 PPT 프리셋이 노출되어야 한다.
+    status_body = client.get("/api/status").json()
+    assert "ppt_illustration" in status_body["trace_presets"]
+    assert "ppt_photo" in status_body["trace_presets"]
+    assert "ppt_lineart" in status_body["trace_presets"]
+
+    # 1. item_id 기반 PPT 호환 SVG 정리(<use> 인라인 전개 검증)
+    res_ppt = client.post(
+        "/api/export/ppt-svg",
+        json={"item_id": "demo_run", "inline_use": True, "flatten_patterns": True},
+    )
+    assert res_ppt.status_code == 200
+    assert "image/svg+xml" in res_ppt.headers["content-type"]
+    stats = json.loads(res_ppt.headers["x-ppt-sanitize-stats"])
+    assert stats["inlined_uses"] == 1
+    root = ET.fromstring(res_ppt.text)
+    assert all(not el.tag.endswith("use") for el in root.iter())
+
+    # 2. ROI 파라미터 + ppt_photo 프리셋 변환 테스트
+    img = Image.new("RGB", (240, 240), (245, 245, 245))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([50, 50, 190, 190], fill=(70, 80, 90), outline=(20, 20, 20), width=4)
+    draw.rectangle([90, 90, 150, 150], fill=(220, 185, 60))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    res_conv = client.post(
+        "/api/convert",
+        files={"file": ("socket_roi.png", buf.getvalue(), "image/png")},
+        data={
+            "engine": "vtracer",
+            "trace_preset": "ppt_photo",
+            "auto_crop": "false",
+            "roi": "[0.15, 0.15, 0.7, 0.7]",
+        },
+    )
+    assert res_conv.status_code == 200
+    out_id = res_conv.json()["out_id"]
+
+    for _ in range(50):
+        st = client.get("/api/status").json()
+        if st["active_job"] is None:
+            break
+        time.sleep(0.1)
+
+    history = client.get("/api/history").json()
+    match = next((h for h in history if h["id"] == out_id), None)
+    assert match is not None
+    assert match["status"] == "ok"
+    assert match["meta"]["trace_preset"] == "ppt_photo"
+    assert match["meta"]["preprocess"]["roi_applied"] is True

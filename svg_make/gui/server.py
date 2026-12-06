@@ -23,6 +23,10 @@ os.environ.setdefault(
     "PYTORCH_CUDA_ALLOC_CONF",
     "garbage_collection_threshold:0.8,max_split_size_mb:128",
 )
+# 폐쇄망(오프라인) 환경에서 Hugging Face Hub 네트워크 조회 및 타임아웃 지연을 차단
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import (
@@ -42,12 +46,15 @@ from svg_make.layers import (
     parse_svg_layers,
     save_split_layers,
 )
+from svg_make.ppt_export import sanitize_svg_for_ppt
+from svg_make.preprocess import PreprocessOptions
 from svg_make.profiles import (
     PROFILES,
     apply_overrides,
     estimate_memory_gb,
     select_profile,
 )
+from svg_make.tracer import TRACE_PRESETS, trace_image
 
 TEMPERATURE_PRESETS: dict[str, float] = {
     "cad": 0.0,
@@ -68,6 +75,17 @@ def _configure_utf8_console() -> None:
                 stream.reconfigure(encoding="utf-8")
             except Exception:
                 pass
+
+
+def _format_duration(seconds: float) -> str:
+    """초 단위 소요 시간을 읽기 쉬운 한글 형식(예: 1분 9.1초)으로 변환한다."""
+    if seconds < 60:
+        return f"{seconds:.1f}초"
+    mins, rem = divmod(seconds, 60)
+    hours, mins = divmod(int(mins), 60)
+    if hours > 0:
+        return f"{hours}시간 {mins}분 {round(rem)}초"
+    return f"{mins}분 {rem:.1f}초"
 
 
 def _safe_stem(filename: str) -> str:
@@ -142,6 +160,53 @@ class LayerExportRequest(BaseModel):
     filename_prefix: str | None = None
 
 
+class PptSvgExportRequest(BaseModel):
+    """PowerPoint 호환 정리 SVG 내보내기 요청 스키마."""
+
+    svg_text: str | None = None
+    item_id: str | None = None
+    layer_ids: list[str] | None = None
+    filename_prefix: str | None = None
+    inline_use: bool = True
+    flatten_patterns: bool = True
+    remove_background: bool = False
+
+
+def _parse_roi_param(roi: str | None) -> tuple[float, float, float, float] | None:
+    """폼 파라미터(JSON 배열 또는 쉼표 구분 문자열)를 정규화 ROI 튜플(x, y, w, h)로 파싱한다."""
+    if roi is None or not roi.strip():
+        return None
+    raw = roi.strip()
+    try:
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list) or len(parsed) != 4:
+                raise ValueError("ROI 배열은 4개 숫자여야 합니다.")
+            vals = [float(v) for v in parsed]
+        else:
+            parts = [p.strip() for p in raw.split(",")]
+            if len(parts) != 4:
+                raise ValueError("ROI는 x,y,w,h 4개 값이어야 합니다.")
+            vals = [float(p) for p in parts]
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"잘못된 ROI 영역 형식입니다: {exc}"
+        ) from exc
+
+    rx, ry, rw, rh = vals
+    rx = max(0.0, min(0.99, rx))
+    ry = max(0.0, min(0.99, ry))
+    rw = max(0.0, min(1.0 - rx, rw))
+    rh = max(0.0, min(1.0 - ry, rh))
+    if rw < 0.02 or rh < 0.02:
+        raise HTTPException(
+            status_code=400, detail="선택한 ROI 영역이 너무 작습니다(최소 2% 이상)."
+        )
+    if rx <= 0.002 and ry <= 0.002 and rw >= 0.996 and rh >= 0.996:
+        return None
+    return (rx, ry, rw, rh)
+
+
 def _resolve_profile(
     *,
     profile_name: str,
@@ -155,9 +220,12 @@ def _resolve_profile(
     warnings: list[str] = []
     if profile_name == "auto":
         if gpu_info.get("available"):
+            effective_free = float(
+                gpu_info.get("effective_free_gb", gpu_info["free_gb"])
+            )
             profile, auto_warnings = select_profile(
                 total_gb=float(gpu_info["total_gb"]),
-                free_gb=float(gpu_info["free_gb"]),
+                free_gb=effective_free,
             )
             warnings.extend(auto_warnings)
         else:
@@ -231,6 +299,18 @@ def create_app(
                 for k, v in PROFILES.items()
             },
             "presets": TEMPERATURE_PRESETS,
+            "trace_presets": {
+                k: {
+                    "name": v.name,
+                    "label": v.label,
+                    "description": v.description,
+                    "clustering": v.clustering,
+                    "mode": v.mode,
+                    "filter_speckle": v.filter_speckle,
+                    "corner_threshold": v.corner_threshold,
+                }
+                for k, v in TRACE_PRESETS.items()
+            },
             "active_job": (
                 {
                     "job_id": cur_job.job_id,
@@ -311,7 +391,9 @@ def create_app(
             raw_txt = folder / "raw.txt"
             compare_html = folder / "compare.html"
 
-            src_name = Path(str(meta.get("input_image") or folder.name)).name
+            src_name = Path(
+                str(meta.get("orig_filename") or meta.get("input_image") or folder.name)
+            ).name
             entries.append(
                 (
                     mtime,
@@ -443,6 +525,55 @@ def create_app(
             "files": [p.name for p in saved],
         }
 
+    @app.post("/api/export/ppt-svg")
+    def api_export_ppt_svg(req: PptSvgExportRequest) -> Response:
+        """SVG를 PowerPoint(PPT) 호환 형식으로 정리(`<use>` 인라인·`<pattern>` 정리·배경 제거)하여 반환한다."""
+        stem = "output"
+        if req.svg_text and req.svg_text.strip():
+            source_svg = req.svg_text
+            if req.filename_prefix:
+                stem = _safe_stem(req.filename_prefix)
+            elif req.item_id:
+                try:
+                    _, _, stem = _read_item_svg(req.item_id)
+                except HTTPException:
+                    stem = _safe_stem(req.item_id)
+        elif req.item_id:
+            _, raw_svg, stem = _read_item_svg(req.item_id)
+            if req.layer_ids is not None:
+                source_svg = build_filtered_svg(raw_svg, req.layer_ids)
+            else:
+                source_svg = raw_svg
+            if req.filename_prefix:
+                stem = _safe_stem(req.filename_prefix)
+        else:
+            raise HTTPException(
+                status_code=400, detail="svg_text 또는 item_id 중 하나가 필요합니다."
+            )
+
+        try:
+            clean_svg, stats = sanitize_svg_for_ppt(
+                source_svg,
+                inline_use=req.inline_use,
+                flatten_patterns=req.flatten_patterns,
+                remove_background=req.remove_background,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail=f"PPT 호환 SVG 변환 실패: {exc}"
+            ) from exc
+
+        fname = f"{stem}__ppt.svg"
+        encoded = urllib.parse.quote(fname)
+        return Response(
+            content=clean_svg.encode("utf-8"),
+            media_type="image/svg+xml; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"ppt_ready.svg\"; filename*=UTF-8''{encoded}",
+                "X-PPT-Sanitize-Stats": json.dumps(stats),
+            },
+        )
+
     @app.post("/api/model/unload")
     def api_unload_model() -> dict[str, Any]:
         with active_job_lock:
@@ -463,6 +594,7 @@ def create_app(
     async def api_convert(
         file: UploadFile | None = File(default=None),
         sample_name: str | None = Form(default=None),
+        engine: str = Form(default="vtracer"),
         profile: str = Form(default="auto"),
         quant: str | None = Form(default=None),
         sam_chunk: int | None = Form(default=None),
@@ -471,38 +603,89 @@ def create_app(
         resolution: int = Form(default=2048),
         preset: str = Form(default="cad"),
         temperature: float | None = Form(default=None),
+        hybrid_guide: bool = Form(default=False),
+        hybrid_strip_text: bool = Form(default=True),
+        # 공통 도면 전처리 강화 옵션
+        auto_crop: bool = Form(default=True),
+        enhance_lines: bool = Form(default=True),
+        invert_dark_bg: bool = Form(default=False),
+        upscale_low_res: bool = Form(default=True),
+        roi: str | None = Form(default=None),
+        # VTracer 정밀 트레이싱 전용 옵션
+        trace_preset: str = Form(default="cad_color"),
+        trace_mode: str | None = Form(default=None),
+        filter_speckle: int | None = Form(default=None),
+        corner_threshold: int | None = Form(default=None),
+        max_colors: int | None = Form(default=None),
+        group_by_color: bool = Form(default=True),
+        drop_background: bool = Form(default=False),
     ) -> JSONResponse:
         if file is None and not sample_name:
             raise HTTPException(
                 status_code=400, detail="이미지 파일을 업로드하거나 샘플을 선택해 주세요."
             )
-        if not model_dir.exists():
+        if engine not in ("vtracer", "ai"):
             raise HTTPException(
-                status_code=400,
-                detail=f"모델 폴더({model_dir})가 없습니다. 먼저 scripts/download_model.ps1을 실행해 주세요.",
+                status_code=400, detail=f"지원하지 않는 변환 엔진입니다: {engine}"
             )
-        if resolution not in (1024, 2048):
-            raise HTTPException(status_code=400, detail="해상도는 1024 또는 2048만 지원합니다.")
-        if preset not in TEMPERATURE_PRESETS:
-            raise HTTPException(status_code=400, detail=f"지원하지 않는 프리셋입니다: {preset}")
 
-        gpu = get_gpu_status()
-        if not gpu.get("available"):
-            raise HTTPException(status_code=400, detail="CUDA GPU를 사용할 수 없습니다.")
+        roi_box = _parse_roi_param(roi)
+        pre_opts = PreprocessOptions(
+            auto_crop=auto_crop,
+            enhance_lines=enhance_lines,
+            invert_dark_bg=invert_dark_bg,
+            upscale_low_res=upscale_low_res if engine == "vtracer" else False,
+            pad_to_square=(engine == "ai"),
+            roi_box=roi_box,
+        )
 
-        resolved_profile, warnings = _resolve_profile(
-            profile_name=profile,
-            quant=quant if quant else None,
-            sam_chunk=sam_chunk,
-            max_new_tokens=max_new_tokens,
-            offload_vision=offload_vision,
-            gpu_info=gpu,
-        )
-        eff_temp = (
-            float(temperature)
-            if temperature is not None
-            else TEMPERATURE_PRESETS[preset]
-        )
+        resolved_profile: Any = None
+        warnings: list[str] = []
+        eff_temp = 0.0
+
+        if engine == "vtracer":
+            if trace_preset not in TRACE_PRESETS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"지원하지 않는 트레이싱 프리셋입니다: {trace_preset}",
+                )
+            if trace_mode and trace_mode not in ("spline", "polygon", "pixel"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"지원하지 않는 곡선 모드입니다: {trace_mode}",
+                )
+        else:
+            if not model_dir.exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"모델 폴더({model_dir})가 없습니다. 먼저 scripts/download_model.ps1을 실행해 주세요.",
+                )
+            if resolution not in (1024, 2048):
+                raise HTTPException(
+                    status_code=400, detail="해상도는 1024 또는 2048만 지원합니다."
+                )
+            if preset not in TEMPERATURE_PRESETS:
+                raise HTTPException(
+                    status_code=400, detail=f"지원하지 않는 프리셋입니다: {preset}"
+                )
+
+            gpu = get_gpu_status()
+            if not gpu.get("available"):
+                raise HTTPException(status_code=400, detail="CUDA GPU를 사용할 수 없습니다.")
+
+            resolved_profile, warnings = _resolve_profile(
+                profile_name=profile,
+                quant=quant if quant else None,
+                sam_chunk=sam_chunk,
+                max_new_tokens=max_new_tokens,
+                offload_vision=offload_vision,
+                gpu_info=gpu,
+            )
+            eff_temp = (
+                float(temperature)
+                if temperature is not None
+                else TEMPERATURE_PRESETS[preset]
+            )
 
         with active_job_lock:
             cur_id = active_job_id["current"]
@@ -551,26 +734,63 @@ def create_app(
 
         def _worker() -> None:
             try:
-                job.push_event(
-                    {
-                        "stage": "started",
-                        "message": (
-                            f"변환 시작: {orig_name} "
-                            f"(프로파일 {resolved_profile.name}, {resolved_profile.quant.upper()}, {resolution}px)"
-                        ),
-                        "warnings": warnings,
-                    }
-                )
-                result = svg_engine.convert(
-                    image_path=source_path,
-                    out_dir=out_dir,
-                    model_dir=model_dir,
-                    profile=resolved_profile,
-                    resolution=resolution,
-                    temperature=eff_temp,
-                    cancel_event=job.cancel_event,
-                    on_progress=job.push_event,
-                )
+                if engine == "vtracer":
+                    tp = TRACE_PRESETS[trace_preset]
+                    job.push_event(
+                        {
+                            "stage": "started",
+                            "message": f"정밀 트레이싱 시작: {orig_name} (VTracer · {tp.label})",
+                            "warnings": warnings,
+                        }
+                    )
+                    result = trace_image(
+                        image_path=source_path,
+                        out_dir=out_dir,
+                        preset_name=trace_preset,
+                        mode_override=trace_mode or None,
+                        filter_speckle=filter_speckle,
+                        corner_threshold=corner_threshold,
+                        max_colors=max_colors,
+                        group_by_color=group_by_color,
+                        drop_background=drop_background,
+                        preprocess_options=pre_opts,
+                        on_progress=job.push_event,
+                    )
+                else:
+                    mode_tag = "하이브리드 AI" if hybrid_guide else "AI"
+                    job.push_event(
+                        {
+                            "stage": "started",
+                            "message": (
+                                f"{mode_tag} 변환 시작: {orig_name} "
+                                f"(프로파일 {resolved_profile.name}, {resolved_profile.quant.upper()}, {resolution}px)"
+                            ),
+                            "warnings": warnings,
+                        }
+                    )
+                    result = svg_engine.convert(
+                        image_path=source_path,
+                        out_dir=out_dir,
+                        model_dir=model_dir,
+                        profile=resolved_profile,
+                        resolution=resolution,
+                        temperature=eff_temp,
+                        preprocess_options=pre_opts,
+                        hybrid_guide=hybrid_guide,
+                        hybrid_strip_text=hybrid_strip_text,
+                        cancel_event=job.cancel_event,
+                        on_progress=job.push_event,
+                    )
+
+                # 업로드 파일의 원본 파일명(source.png 대신 실제 이름)을 run.json에 보존
+                result["orig_filename"] = orig_name
+                run_json_file = out_dir / "run.json"
+                if run_json_file.is_file():
+                    run_json_file.write_text(
+                        json.dumps(result, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+
                 encoded_rel = "/".join(
                     urllib.parse.quote(part) for part in rel_id.split("/")
                 )
@@ -591,10 +811,17 @@ def create_app(
                 }
                 status = result.get("status", "error")
                 if status == "ok":
-                    msg = (
-                        f"SVG 변환 완료 ({result['new_tokens']:,} 토큰, "
-                        f"{result['seconds']}초, {result['tokens_per_sec']} tok/s)"
-                    )
+                    dur = _format_duration(float(result.get("seconds") or 0.0))
+                    if engine == "vtracer":
+                        msg = (
+                            f"정밀 트레이싱 완료 ({result.get('path_count', 0):,}개 패스 · "
+                            f"{result.get('layer_count', 0)}개 레이어, 소요 {dur})"
+                        )
+                    else:
+                        msg = (
+                            f"SVG 변환 완료 ({result['new_tokens']:,} 토큰, "
+                            f"소요 {dur}, {result['tokens_per_sec']} tok/s)"
+                        )
                 else:
                     msg = result.get("error") or f"변환 종료 (상태: {status})"
                 job.finish(status=status, result=enriched, message=msg)
@@ -613,7 +840,8 @@ def create_app(
                 "job_id": job_id,
                 "out_id": rel_id,
                 "image_name": orig_name,
-                "profile": resolved_profile.name,
+                "engine": engine,
+                "profile": resolved_profile.name if resolved_profile else "VTracer",
                 "warnings": warnings,
             }
         )

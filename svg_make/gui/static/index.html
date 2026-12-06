@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Unlimited-SVG Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <div class="app-shell">
@@ -79,13 +79,21 @@
               </div>
 
               <div class="dropzone-preview hidden" id="dropzonePreview">
-                <img id="previewImg" alt="선택된 이미지 미리보기" />
+                <div class="preview-stage" id="previewStage">
+                  <img id="previewImg" alt="선택된 이미지 미리보기" draggable="false" />
+                  <div class="roi-box hidden" id="roiBox"></div>
+                  <span class="roi-badge hidden" id="roiBadge">크롭 적용</span>
+                </div>
                 <div class="preview-bar">
                   <div class="preview-meta">
                     <span class="preview-name" id="previewName">-</span>
                     <span class="preview-dim" id="previewDim">-</span>
                   </div>
-                  <button type="button" class="btn-mini btn-ghost" id="btnClearInput">변경</button>
+                  <div class="preview-actions">
+                    <button type="button" class="btn-mini btn-ghost" id="btnToggleRoi" title="사진에서 핵심 제품 영역만 드래그해 확대 변환합니다">영역 크롭</button>
+                    <button type="button" class="btn-mini btn-ghost hidden" id="btnResetRoi" title="선택한 크롭 영역을 해제합니다">초기화</button>
+                    <button type="button" class="btn-mini btn-ghost" id="btnClearInput">변경</button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -98,98 +106,234 @@
             </div>
           </section>
 
-          <!-- 2. 변환 프리셋 & 해상도 -->
+          <!-- 2. 변환 엔진 · 프리셋 · 도면 전처리 -->
           <section class="panel-card">
             <div class="card-header">
-              <h2>2. 이미지 유형 및 해상도</h2>
+              <h2>2. 변환 엔진 및 도면 프리셋</h2>
             </div>
 
-            <div class="preset-grid" id="presetGrid">
-              <button type="button" class="preset-btn active" data-preset="cad">
-                <span class="preset-title">CAD · 도면</span>
-                <span class="preset-desc">Temp 0.0 · 정밀 선/치수</span>
+            <div class="segmented engine-segmented" id="engineSegment" role="tablist" aria-label="변환 엔진 선택">
+              <button type="button" class="seg-btn active" data-engine="vtracer" role="tab" aria-selected="true">
+                정밀 트레이싱 (VTracer)
               </button>
-              <button type="button" class="preset-btn" data-preset="chart">
-                <span class="preset-title">차트 · 다이어그램</span>
-                <span class="preset-desc">Temp 0.0 · 도형/텍스트</span>
-              </button>
-              <button type="button" class="preset-btn" data-preset="photo">
-                <span class="preset-title">사진 · 일러스트</span>
-                <span class="preset-desc">Temp 0.6 · 다양한 스트로크</span>
+              <button type="button" class="seg-btn" data-engine="ai" role="tab" aria-selected="false">
+                AI 시맨틱 (Unlimited-SVG)
               </button>
             </div>
 
-            <div class="field-row">
-              <label class="field-label">입력 해상도</label>
-              <div class="segmented" id="resSegment">
-                <button type="button" class="seg-btn active" data-res="2048">2048px 정밀</button>
-                <button type="button" class="seg-btn" data-res="1024">1024px 테스트</button>
+            <!-- 선택한 엔진에 대한 동적 설명 카드 -->
+            <div class="engine-guide" id="engineGuide">
+              <div class="engine-guide-top">
+                <span class="engine-guide-title" id="engineGuideTitle">정밀 트레이싱 (VTracer)</span>
+                <span class="badge badge-accent" id="engineGuideBadge">0.5~2초 · GPU 불필요</span>
               </div>
+              <ul class="engine-guide-list" id="engineGuideList">
+                <li>원본의 미세 선·치수·기호를 <strong>생략 없이 픽셀 그대로</strong> 벡터화합니다.</li>
+                <li>AutoCAD 색상별 자동 레이어 분리(<code>background</code>, <code>green</code>, <code>red</code> 등)를 지원합니다.</li>
+                <li class="guide-tip">글자는 윤곽 <code>&lt;path&gt;</code>로 생성됩니다. 편집 가능한 <code>&lt;text&gt;</code>·도형 구조화가 필요하면 <strong>AI 시맨틱</strong>을 선택하세요.</li>
+              </ul>
+            </div>
+
+            <!-- VTracer 전용 프리셋 -->
+            <div id="tracePresetGroup">
+              <div class="preset-grid" id="tracePresetGrid">
+                <button type="button" class="preset-btn active" data-trace-preset="cad_color">
+                  <span class="preset-title">컬러 CAD 도면</span>
+                  <span class="preset-desc">직각 모서리 · 색상별 레이어</span>
+                </button>
+                <button type="button" class="preset-btn" data-trace-preset="cad_bw">
+                  <span class="preset-title">흑백 도면 · 스캔</span>
+                  <span class="preset-desc">2D 선화 · 다크 자동 반전</span>
+                </button>
+                <button type="button" class="preset-btn" data-trace-preset="ppt_illustration">
+                  <span class="preset-title">PPT 기술 일러스트 <span class="badge badge-accent">추천</span></span>
+                  <span class="preset-desc">실키 컬러 + 2단계 굵기 외곽선 합성</span>
+                </button>
+                <button type="button" class="preset-btn" data-trace-preset="ppt_photo">
+                  <span class="preset-title">PPT 제품 일러스트</span>
+                  <span class="preset-desc">실사진 부드럽게 벡터화 (선화 없음)</span>
+                </button>
+                <button type="button" class="preset-btn" data-trace-preset="ppt_lineart">
+                  <span class="preset-title">PPT 기술 도식 (라인아트)</span>
+                  <span class="preset-desc">장비 사진 → 특허/매뉴얼 선화</span>
+                </button>
+                <button type="button" class="preset-btn" data-trace-preset="detailed_color">
+                  <span class="preset-title">고디테일 컬러</span>
+                  <span class="preset-desc">로고/일러스트 · 부드러운 곡선</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- AI (Unlimited-SVG) 전용 프리셋 & 해상도 -->
+            <div id="aiPresetGroup" class="hidden">
+              <div class="preset-grid" id="presetGrid">
+                <button type="button" class="preset-btn active" data-preset="cad">
+                  <span class="preset-title">CAD · 도면</span>
+                  <span class="preset-desc">Temp 0.0 · 정밀 선/치수</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="chart">
+                  <span class="preset-title">차트 · 다이어그램</span>
+                  <span class="preset-desc">Temp 0.0 · 도형/텍스트</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="photo">
+                  <span class="preset-title">사진 · 일러스트</span>
+                  <span class="preset-desc">Temp 0.6 · 다양한 스트로크</span>
+                </button>
+              </div>
+
+              <div class="ai-photo-warn hidden" id="aiPhotoWarn">
+                <span>⚠ 사진 파일에 <strong>Temp 0.0</strong>을 쓰면 반복 루프·XML 오류가 날 수 있습니다.</span>
+                <button type="button" class="btn-mini" id="btnSwitchAiPhotoPreset">사진 · 일러스트(0.6) 적용</button>
+              </div>
+
+              <div class="field-row" style="margin-top: 8px;">
+                <label class="field-label">입력 해상도</label>
+                <div class="segmented" id="resSegment">
+                  <button type="button" class="seg-btn active" data-res="2048">2048px 정밀</button>
+                  <button type="button" class="seg-btn" data-res="1024">1024px 테스트</button>
+                </div>
+              </div>
+
+              <!-- 하이브리드 정밀 외곽 + AI 시맨틱 채색 옵션 (방안 B) -->
+              <div class="hybrid-box">
+                <label class="check-row hybrid-main-check" title="AI의 금속 그라디언트·시맨틱 레이어에 VTracer 정밀 실루엣 클리핑(외곽 밖 잡티 절삭)과 2단계 외곽선·고대비 마킹을 1:1 정렬 합성합니다">
+                  <input type="checkbox" id="optHybridGuide" />
+                  <span><strong>하이브리드 정밀 외곽 보정</strong> (실루엣 클리핑 + 선화)</span>
+                </label>
+                <label class="check-row hybrid-sub-check" id="rowHybridStripText" title="AI가 잘못 읽은 오타 <text>(예: VE/LRET)를 제거하고 원본 정밀 로고·선화로 대체합니다">
+                  <input type="checkbox" id="optHybridStripText" checked disabled />
+                  <span>AI 오타 &lt;text&gt; 제거 (원본 정밀 마킹 사용)</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 공통 도면 전처리 강화 옵션 -->
+            <div class="preprocess-box">
+              <span class="mini-label">도면 전처리 강화 (공통)</span>
+              <label class="check-row" title="넓은 단색/다크 여백을 자동 제거해 도면 본체를 캔버스에 꽉 채웁니다">
+                <input type="checkbox" id="optAutoCrop" checked />
+                <span>자동 여백 크롭 (Auto-Crop)</span>
+              </label>
+              <label class="check-row" title="저해상도 CAD 도면의 1px 얇은 선이 흐려지지 않도록 선명화 및 2배 보강합니다 (실사 사진 AI 모드에서는 꺼 두는 것을 권장)">
+                <input type="checkbox" id="optEnhanceLines" checked />
+                <span>얇은 선 선명화 · 저해상도 2× 보강 (도면용)</span>
+              </label>
+              <label class="check-row" title="AutoCAD 검은 화면을 흰 배경·고대비 선으로 변환합니다">
+                <input type="checkbox" id="optInvertDark" />
+                <span>다크 배경 → 흰 배경 반전</span>
+              </label>
             </div>
           </section>
 
-          <!-- 3. 고급 GPU / 생성 설정 -->
+          <!-- 3. 고급 설정 (엔진별 자동 전환) -->
           <section class="panel-card">
             <details id="advancedDetails">
               <summary class="card-header clickable">
-                <h2>3. 고급 GPU · 생성 설정</h2>
+                <h2 id="advancedTitle">3. 고급 트레이싱 설정</h2>
                 <span class="chevron" aria-hidden="true">▾</span>
               </summary>
 
               <div class="advanced-body">
-                <div class="form-grid">
-                  <label class="form-field">
-                    <span>메모리 프로파일</span>
-                    <select id="optProfile">
-                      <option value="auto" selected>자동 감지 (권장)</option>
-                      <option value="P6">P6 · 6GB (NF4)</option>
-                      <option value="P8">P8 · 8GB (INT8)</option>
-                      <option value="P10">P10 · 10GB (BF16)</option>
-                      <option value="P12">P12 · 12GB+ (BF16)</option>
-                    </select>
-                  </label>
+                <!-- VTracer 고급 설정 -->
+                <div id="vtracerAdvanced">
+                  <div class="form-grid">
+                    <label class="form-field">
+                      <span>곡선 모드</span>
+                      <select id="optTraceMode">
+                        <option value="" selected>프리셋 기본</option>
+                        <option value="spline">부드러운 곡선 (spline)</option>
+                        <option value="polygon">직선·다각형 (polygon)</option>
+                      </select>
+                    </label>
 
-                  <label class="form-field">
-                    <span>양자화 방식</span>
-                    <select id="optQuant">
-                      <option value="">프로파일 기본</option>
-                      <option value="nf4">NF4 (빠름 · 저VRAM)</option>
-                      <option value="int8">INT8 (정밀 · 8GB+)</option>
-                      <option value="bf16">BF16 (무손실 · 10GB+)</option>
-                    </select>
-                  </label>
+                    <label class="form-field">
+                      <span>잡티 제거 (px)</span>
+                      <input type="number" id="optFilterSpeckle" min="0" max="64" step="1" placeholder="기본 (2)" />
+                    </label>
 
-                  <label class="form-field">
-                    <span>SAM 청크 행 수</span>
-                    <select id="optSamChunk">
-                      <option value="">프로파일 기본</option>
-                      <option value="512">512 (초저VRAM)</option>
-                      <option value="1024">1024 (6GB 권장)</option>
-                      <option value="2048">2048 (8~10GB)</option>
-                      <option value="4096">4096 (12GB+)</option>
-                    </select>
-                  </label>
+                    <label class="form-field">
+                      <span>모서리 유지 각도 (°)</span>
+                      <input type="number" id="optCornerThreshold" min="10" max="120" step="5" placeholder="기본 (45)" />
+                    </label>
 
-                  <label class="form-field">
-                    <span>최대 생성 토큰</span>
-                    <input type="number" id="optMaxTokens" min="500" max="32000" step="500" value="30000" />
-                  </label>
+                    <label class="form-field">
+                      <span>최대 색상 수 (비우면 자동)</span>
+                      <input type="number" id="optMaxColors" min="2" max="64" step="1" placeholder="자동 (원색 보존)" />
+                    </label>
+                  </div>
 
-                  <label class="form-field">
-                    <span>Temperature (비우면 프리셋)</span>
-                    <input type="number" id="optTemp" min="0" max="1.5" step="0.1" placeholder="자동 (프리셋)" />
-                  </label>
+                  <div class="trace-checks">
+                    <label class="check-row" title="유사 색조를 AutoCAD 색상 레이어(green, red, yellow, background 등)로 자동 그룹핑합니다">
+                      <input type="checkbox" id="optGroupColors" checked />
+                      <span>색상별 자동 레이어 분리</span>
+                    </label>
+                    <label class="check-row" title="배경 사각형을 제거해 투명 배경 SVG를 바로 생성합니다">
+                      <input type="checkbox" id="optDropBg" />
+                      <span>배경 레이어 제거 (투명 SVG)</span>
+                    </label>
+                  </div>
+                </div>
 
-                  <label class="form-field toggle-field">
-                    <span>비전 CPU 오프로드</span>
-                    <input type="checkbox" id="optOffload" checked />
-                  </label>
+                <!-- AI (Unlimited-SVG) 고급 GPU 설정 -->
+                <div id="aiAdvanced" class="hidden">
+                  <div class="form-grid">
+                    <label class="form-field">
+                      <span>메모리 프로파일</span>
+                      <select id="optProfile">
+                        <option value="auto" selected>자동 감지 (권장)</option>
+                        <option value="P6">P6 · 6GB (NF4)</option>
+                        <option value="P8">P8 · 8GB (INT8)</option>
+                        <option value="P10">P10 · 10GB (BF16)</option>
+                        <option value="P12">P12 · 12GB+ (BF16)</option>
+                      </select>
+                    </label>
+
+                    <label class="form-field">
+                      <span>양자화 방식</span>
+                      <select id="optQuant">
+                        <option value="">프로파일 기본</option>
+                        <option value="nf4">NF4 (빠름 · 저VRAM)</option>
+                        <option value="int8">INT8 (정밀 · 8GB+)</option>
+                        <option value="bf16">BF16 (무손실 · 10GB+)</option>
+                      </select>
+                    </label>
+
+                    <label class="form-field">
+                      <span>SAM 청크 행 수</span>
+                      <select id="optSamChunk">
+                        <option value="">프로파일 기본</option>
+                        <option value="512">512 (초저VRAM)</option>
+                        <option value="1024">1024 (6GB 권장)</option>
+                        <option value="2048">2048 (8~10GB)</option>
+                        <option value="4096">4096 (12GB+)</option>
+                      </select>
+                    </label>
+
+                    <label class="form-field">
+                      <span>최대 생성 토큰</span>
+                      <input type="number" id="optMaxTokens" min="500" max="32000" step="500" value="30000" />
+                    </label>
+
+                    <label class="form-field">
+                      <span>Temperature (비우면 프리셋)</span>
+                      <input type="number" id="optTemp" min="0" max="1.5" step="0.1" placeholder="자동 (프리셋)" />
+                    </label>
+
+                    <label class="form-field">
+                      <span>비전 CPU 오프로드</span>
+                      <select id="optOffload">
+                        <option value="" selected>프로파일 기본</option>
+                        <option value="true">사용 (VRAM 절약)</option>
+                        <option value="false">미사용 (12GB+ 고속)</option>
+                      </select>
+                    </label>
+                  </div>
                 </div>
               </div>
             </details>
 
-            <!-- 실시간 예상 VRAM 미터 -->
-            <div class="vram-meter">
+            <!-- 실시간 예상 VRAM 미터 (AI 모드에서만 표시) -->
+            <div class="vram-meter hidden" id="vramMeterBox">
               <div class="vram-meter-top">
                 <span class="mini-label">예상 피크 VRAM</span>
                 <span class="vram-nums" id="estVramText">계산 중...</span>
@@ -268,7 +412,7 @@
               <span>·</span>
               <span id="progSpeed">0.0 tok/s</span>
               <span>·</span>
-              <span id="progElapsed">0.0초</span>
+              <span id="progElapsed">소요 0.0초</span>
             </div>
           </div>
           <div class="progress-msg-row">
@@ -291,6 +435,23 @@
             </div>
             <h3>이미지를 선택하거나 하단 히스토리를 클릭하세요</h3>
             <p>마우스 휠로 확대/축소하고 드래그해 패닝할 수 있으며, 슬라이더로 원본과 SVG를 픽셀 단위로 겹쳐 비교할 수 있습니다.</p>
+          </div>
+
+          <!-- 실패/오류 결과 진단 카드 (output.svg가 없는 항목 선택 시 표시) -->
+          <div class="stage-error-wrap hidden" id="stageErrorCard">
+            <div class="stage-error-card">
+              <div class="stage-error-head">
+                <span class="badge badge-err" id="stageErrorBadge">error</span>
+                <h3 id="stageErrorTitle">SVG를 생성하지 못했습니다</h3>
+              </div>
+              <p class="stage-error-detail" id="stageErrorDetail">-</p>
+              <div class="stage-error-guide" id="stageErrorGuide"></div>
+              <div class="stage-error-actions">
+                <button type="button" class="btn-accent" id="btnErrSwitchVtracer">VTracer 'PPT 기술 일러스트'로 전환</button>
+                <button type="button" class="btn-secondary" id="btnErrSwitchAiPhoto">AI '사진 · 일러스트 (Temp 0.6)'로 전환</button>
+                <button type="button" class="btn-mini" id="btnErrViewRaw">원본 출력(raw.txt) 코드 보기</button>
+              </div>
+            </div>
           </div>
 
           <!-- 1) 슬라이더 비교 뷰 -->
@@ -348,8 +509,45 @@
           </div>
         </div>
 
-          <!-- 우측 레이어 인스펙터 패널 -->
+          <!-- 우측 레이어 · PPT 편집 인스펙터 패널 -->
           <aside class="layer-panel" id="layerPanel">
+            <!-- PPT 발표 스타일 & 배경 투명화 -->
+            <div class="ppt-style-box">
+              <div class="layer-title-row">
+                <span class="mini-label">PPT 발표 스타일</span>
+                <button type="button" class="btn-mini btn-ghost hidden" id="btnClearFocus" title="핵심 부품 강조(★)를 모두 해제합니다">★ 해제</button>
+              </div>
+              <div class="segmented ppt-style-seg" id="pptStyleBar" role="tablist" aria-label="PPT 스타일 프리셋">
+                <button type="button" class="seg-btn active" data-ppt-style="original">원본</button>
+                <button type="button" class="seg-btn" data-ppt-style="lineart">라인아트</button>
+                <button type="button" class="seg-btn" data-ppt-style="monochrome">모노톤</button>
+                <button type="button" class="seg-btn" data-ppt-style="blueprint">블루프린트</button>
+              </div>
+              <div class="ppt-toggle-row">
+                <label class="check-row" title="배경 레이어(background)를 빼고 투명 배경으로 표시·복사·저장합니다">
+                  <input type="checkbox" id="optExportNoBg" />
+                  <span>배경 제외 (투명)</span>
+                </label>
+                <label class="check-row" title="PPT 슬라이드 위에서 제품이 입체적으로 떠 보이도록 부드러운 그림자를 추가합니다">
+                  <input type="checkbox" id="optSoftShadow" />
+                  <span>소프트 그림자</span>
+                </label>
+              </div>
+              <!-- PPT 기술 일러스트 / 라인아트 마감 슬라이더 -->
+              <div class="finish-sliders hidden" id="finishSliders">
+                <label class="slider-row hidden" id="rowDetailOpacity" title="내부 디테일 선화(outline-detail / lineart)의 진하기를 실시간 조절합니다">
+                  <span class="slider-label">선화 강도</span>
+                  <input type="range" id="optDetailOpacity" min="0" max="100" step="5" value="55" />
+                  <span class="slider-val" id="valDetailOpacity">55%</span>
+                </label>
+                <label class="slider-row hidden" id="rowOuterScale" title="제품 최외곽 실루엣 윤곽선(outline-outer)의 굵기를 실시간 조절합니다">
+                  <span class="slider-label">외곽선 굵기</span>
+                  <input type="range" id="optOuterScale" min="0" max="250" step="10" value="100" />
+                  <span class="slider-val" id="valOuterScale">1.0×</span>
+                </label>
+              </div>
+            </div>
+
             <div class="layer-panel-header">
               <div class="layer-title-row">
                 <h3>SVG 레이어</h3>
@@ -366,16 +564,38 @@
               <div class="layer-empty">SVG 결과를 선택하면 레이어 목록이 표시됩니다.</div>
             </div>
 
+            <!-- SVG <text> 오타 원클릭 편집기 (텍스트가 있을 때만 표시) -->
+            <details class="text-editor-box hidden" id="textEditorSection" open>
+              <summary class="text-editor-summary">
+                <span>텍스트 오타 수정 <span class="badge badge-accent" id="textCountBadge">0</span></span>
+                <span class="chevron" aria-hidden="true">▾</span>
+              </summary>
+              <div class="text-editor-list" id="textEditorList"></div>
+            </details>
+
             <div class="layer-panel-footer">
-              <button type="button" class="btn-secondary full-btn" id="btnExportSelectedSvg" disabled>
-                선택 레이어 조합 저장 (.svg)
+              <div class="ppt-export-grid">
+                <button type="button" class="btn-ppt-copy" id="btnCopyPng" disabled title="현재 화면 그대로 고해상도 투명 PNG를 클립보드에 복사해 PPT에 Ctrl+V로 바로 붙여넣습니다">
+                  PPT 투명 PNG 복사
+                </button>
+                <button type="button" class="btn-secondary" id="btnDownloadPng" disabled title="고해상도(2048px) 투명 배경 PNG 파일로 저장합니다">
+                  PNG 저장
+                </button>
+              </div>
+              <button type="button" class="btn-accent full-btn" id="btnExportPptSvg" disabled title="<use> 인라인 전개 및 <pattern> 정리로 PowerPoint '도형으로 변환' 호환 SVG를 저장합니다">
+                PPT 호환 SVG 저장 (.svg)
               </button>
-              <button type="button" class="btn-accent full-btn" id="btnExportLayersZip" disabled>
-                개별 레이어 ZIP 내보내기 (.zip)
-              </button>
-              <button type="button" class="btn-mini full-btn" id="btnSaveLayersLocal" disabled>
-                outputs/.../layers 폴더에 바로 분리 저장
-              </button>
+              <div class="layer-export-row">
+                <button type="button" class="btn-mini full-btn" id="btnExportSelectedSvg" disabled>
+                  선택 SVG
+                </button>
+                <button type="button" class="btn-mini full-btn" id="btnExportLayersZip" disabled>
+                  레이어 ZIP
+                </button>
+                <button type="button" class="btn-mini full-btn" id="btnSaveLayersLocal" disabled title="outputs/.../layers 폴더에 바로 분리 저장">
+                  폴더 저장
+                </button>
+              </div>
             </div>
           </aside>
         </div>
@@ -406,6 +626,6 @@
   <!-- 토스트 알림 컨테이너 -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

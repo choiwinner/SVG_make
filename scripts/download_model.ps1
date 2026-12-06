@@ -6,6 +6,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:HF_HUB_OFFLINE = "0"
+$env:TRANSFORMERS_OFFLINE = "0"
 $env:HF_HUB_DISABLE_SYMLINKS_WARNING = "1"
 $env:HF_HUB_DOWNLOAD_TIMEOUT = "120"
 $env:PYTHONUTF8 = "1"
